@@ -1,0 +1,200 @@
+--!strict
+-- Simple Roblox Obby system with stages, checkpoints, saving, kill bricks, and moving platforms.
+
+local Players = game:GetService("Players")
+local DataStoreService = game:GetService("DataStoreService")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local STAGE_DS = DataStoreService:GetDataStore("ObbyStages_v1")
+local StageUpdateEvent = ReplicatedStorage:FindFirstChild("StageUpdate")
+
+-- Configuration
+local START_STAGE = 1
+local CHECKPOINT_PREFIX = "Checkpoint" -- e.g., "Checkpoint1"
+local RESPAWN_OFFSET = Vector3.new(0, 4, 0)
+local AUTO_SAVE_INTERVAL = 60 -- seconds
+local MOVING_PLATFORM_SPEED = 6 -- studs/sec
+
+-- Cache checkpoints by stage number
+local Workspace = game:GetService("Workspace")
+local checkpoints: { [number]: BasePart } = {}
+for _, inst in ipairs(Workspace:GetDescendants()) do
+	if inst:IsA("BasePart") and inst.Name:match("^" .. CHECKPOINT_PREFIX .. "%d+$") then
+		local num = tonumber(inst.Name:sub(#CHECKPOINT_PREFIX + 1))
+		if num then
+			checkpoints[num] = inst
+			inst.Anchored = true
+			inst.CanCollide = true
+		end
+	end
+end
+
+-- Utility: get highest defined stage
+local function getMaxStage(): number
+	local m = 0
+	for s, _ in pairs(checkpoints) do
+		if s > m then m = s end
+	end
+	return m
+end
+
+-- Player data in-memory
+type PlayerState = {
+	stage: number,
+	lastSaved: number,
+}
+local state: { [number]: PlayerState } = {}
+
+-- Teleport player to their current stage checkpoint
+local function teleportToStage(plr: Player, stage: number)
+	local char = plr.Character
+	if not char then return end
+	local hrp = char:FindFirstChild("HumanoidRootPart") :: BasePart?
+	if not hrp then return end
+
+	local cp = checkpoints[stage]
+	if cp then
+		hrp.CFrame = cp.CFrame + RESPAWN_OFFSET
+	end
+end
+
+-- Save stage (best-effort)
+local function saveStageAsync(plr: Player, stage: number)
+	local key = ("user_%d_stage"):format(plr.UserId)
+	local ok, err = pcall(function()
+		STAGE_DS:SetAsync(key, stage)
+	end)
+	if not ok then
+		warn("[Obby] Save failed for", plr.UserId, err)
+	end
+end
+
+-- Load stage
+local function loadStage(plr: Player): number
+	local key = ("user_%d_stage"):format(plr.UserId)
+	local stage = START_STAGE
+	local ok, res = pcall(function()
+		return STAGE_DS:GetAsync(key)
+	end)
+	if ok and typeof(res) == "number" then
+		stage = math.max(START_STAGE, math.floor(res))
+	end
+	return stage
+end
+
+-- Advance stage if touching a higher checkpoint
+local function onTouchedCheckpoint(plr: Player, stageNum: number)
+	local ps = state[plr.UserId]
+	if not ps then return end
+	if stageNum > ps.stage then
+		ps.stage = stageNum
+		ps.lastSaved = os.time()
+		if StageUpdateEvent and StageUpdateEvent:IsA("RemoteEvent") then
+			StageUpdateEvent:FireClient(plr, ps.stage)
+		end
+		task.defer(saveStageAsync, plr, ps.stage)
+	end
+end
+
+-- Hook touches for checkpoints and kill bricks
+local function connectTouchHandlers()
+	for stageNum, cp in pairs(checkpoints) do
+		cp.Touched:Connect(function(hit)
+			local plr = Players:GetPlayerFromCharacter(hit.Parent)
+			if not plr then return end
+			onTouchedCheckpoint(plr, stageNum)
+		end)
+	end
+
+	for _, inst in ipairs(Workspace:GetDescendants()) do
+		if inst:IsA("BasePart") and inst.Name == "KillBrick" then
+			inst.Touched:Connect(function(hit)
+				local hum = hit.Parent and hit.Parent:FindFirstChildOfClass("Humanoid")
+				if hum then
+					hum.Health = 0
+				end
+			end)
+		end
+	end
+end
+
+-- Move platforms back and forth between two Attachment points
+-- Setup: Model "MovingPlatform" with PrimaryPart, and two Attachments named A and B inside the model.
+local movingPlatforms: { Model } = {}
+for _, m in ipairs(Workspace:GetDescendants()) do
+	if m:IsA("Model") and m.Name == "MovingPlatform" and m.PrimaryPart then
+		table.insert(movingPlatforms, m)
+		m.PrimaryPart.Anchored = true
+		for _, a in ipairs(m:GetDescendants()) do
+			if a:IsA("Attachment") then
+				-- ok
+			end
+		end
+	end
+end
+
+local function getAttachmentWorldCFrame(m: Model, name: string): CFrame?
+	for _, a in ipairs(m:GetDescendants()) do
+		if a:IsA("Attachment") and a.Name == name and a.Parent and a.Parent:IsA("BasePart") then
+			return (a.Parent :: BasePart).CFrame * CFrame.new(a.Position)
+		end
+	end
+	return nil
+end
+
+local function updateMovingPlatforms(dt: number)
+	for _, m in ipairs(movingPlatforms) do
+		local cp = m.PrimaryPart
+		local a = getAttachmentWorldCFrame(m, "A")
+		local b = getAttachmentWorldCFrame(m, "B")
+		if cp and a and b then
+			local total = (b.Position - a.Position).Magnitude
+			if total < 1e-2 then continue end
+			local t = os.clock() * MOVING_PLATFORM_SPEED
+			local alpha = 0.5 * (1 - math.cos((t % (2 * math.pi))))
+			local pos = a.Position:Lerp(b.Position, alpha)
+			local cf = CFrame.new(pos, pos + (b.Position - a.Position).Unit)
+			cp.CFrame = cf
+		end
+	end
+end
+
+RunService.Heartbeat:Connect(updateMovingPlatforms)
+
+-- Player lifecycle
+Players.PlayerAdded:Connect(function(plr)
+	local st = loadStage(plr)
+	state[plr.UserId] = { stage = st, lastSaved = os.time() }
+
+	plr.CharacterAdded:Connect(function()
+		-- Delay to ensure character fully spawns
+		task.wait(0.1)
+		teleportToStage(plr, state[plr.UserId].stage)
+	end)
+end)
+
+Players.PlayerRemoving:Connect(function(plr)
+	local ps = state[plr.UserId]
+	if ps then
+		saveStageAsync(plr, ps.stage)
+		state[plr.UserId] = nil
+	end
+end)
+
+-- Periodic autosave
+task.spawn(function()
+	while true do
+		task.wait(AUTO_SAVE_INTERVAL)
+		for _, plr in ipairs(Players:GetPlayers()) do
+			local ps = state[plr.UserId]
+			if ps then
+				saveStageAsync(plr, ps.stage)
+			end
+		end
+	end
+end)
+
+-- Initial wiring
+connectTouchHandlers()
+print(("[Obby] Loaded %d checkpoints, max stage %d"):format(#checkpoints, getMaxStage()))
